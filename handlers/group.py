@@ -1,4 +1,4 @@
-"""Public stock-alert group information, available before the membership gate."""
+"""Public stock-alert group/channel information before the membership gate."""
 import html
 import logging
 import re
@@ -37,8 +37,8 @@ async def _group_link(raw, context):
     chat = await context.bot.get_chat(chat_id=int(target),
         read_timeout=3, connect_timeout=3, write_timeout=3, pool_timeout=3)
     username = str(getattr(chat, 'username', '') or '')
-    if getattr(chat, 'type', '') not in {'group', 'supergroup'} or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{4,31}', username):
-        return ''  # Private groups need an owner-supplied invite link.
+    if getattr(chat, 'type', '') not in {'group', 'supergroup', 'channel'} or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{4,31}', username):
+        return ''  # Private destinations need an owner-supplied invite link.
     link = 'https://t.me/' + username
     if len(cache) >= 16:
         cache.clear()
@@ -47,6 +47,8 @@ async def _group_link(raw, context):
 
 
 async def cmd_group(update, context):
+    if getattr(getattr(update, 'effective_chat', None), 'type', None) != 'private':
+        return
     user = update.effective_user
     if not user or user.is_bot or not update.effective_message:
         return
@@ -62,7 +64,7 @@ async def cmd_group(update, context):
     try:
         link = await _group_link(raw, context)
     except (ValueError, TelegramError) as error:
-        logger.warning('Could not resolve stock notification group link (%s).', type(error).__name__)
+        logger.warning('Could not resolve stock announcements link (%s).', type(error).__name__)
         link = ''
     if not link:
         await update.effective_message.reply_text(tr(lang, 'stock_group_unavailable'))

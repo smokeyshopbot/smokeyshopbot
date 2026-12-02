@@ -811,7 +811,7 @@ async def post_init(application):
     await db.start_supplier_lookup_refresh()
     await start_poll_watcher(application)
     await start_api_receipt_watcher(application)
-    logger.info("Performance diagnostics build47 enabled for bot updates (slow threshold: 2 seconds).")
+    logger.info("Performance diagnostics build49 enabled for bot updates (slow threshold: 2 seconds).")
     logger.info("✅ Bot started in user-only mode. Use WebAdmin for all admin actions.")
 
 
@@ -866,7 +866,7 @@ def main():
 
     app.add_error_handler(log_runtime_error)
     app.add_handler(ChatMemberHandler(handle_membership_update, ChatMemberHandler.CHAT_MEMBER), group=-5)
-    # Require every configured channel/group before shop commands or old buttons.
+    # Private-chat routing and required memberships run before shop actions.
     app.add_handler(MessageHandler(filters.ALL, require_channel_membership), group=-4)
     app.add_handler(CallbackQueryHandler(require_channel_membership), group=-4)
     # Votes must be recorded even when the shopping maintenance guard is active.
