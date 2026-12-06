@@ -4,6 +4,7 @@ from utils.update_context import record_timing
 from telegram.ext import ExtBot
 from telegram.error import BadRequest, Forbidden
 from utils.premium_emojis import OUTPUT_METHODS, transform_payload, emoji_rejected, plain_product_payload
+from utils.customer_accounts import website_only_id
 
 class PremiumEmojiBot(ExtBot):
     async def _emoji_settings(self):
@@ -11,6 +12,8 @@ class PremiumEmojiBot(ExtBot):
         return await database.get_secret_settings()
 
     async def _emoji_do_post(self, endpoint, data, **kwargs):
+        if website_only_id(data.get('chat_id')):
+            raise BadRequest('Email-only customer has no Telegram chat. Delivery is available on the website.')
         if endpoint not in OUTPUT_METHODS:
             return await super()._do_post(endpoint=endpoint, data=plain_product_payload(endpoint, data), **kwargs)
         try:

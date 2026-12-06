@@ -2145,6 +2145,10 @@ async def handle_refund_choice(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     order = await db.get_refund_waiting_order_for_user(order_id, user_id)
+    if order and order.get("refund_wallet_initiated_by"):
+        clear_refund_flow(user_id)
+        await query.edit_message_text(tr(lang, "wallet_credit_unavailable"))
+        return
     if not order:
         clear_refund_flow(user_id)
         await query.edit_message_text(tr(lang, "refund_already_handled"))

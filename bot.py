@@ -715,6 +715,9 @@ async def post_init(application):
         await db_conn.pending_payments.create_index([("status", 1), ("created_at", 1)])
         await db_conn.pending_payments.create_index([("pay_type", 1), ("user_id", 1), ("created_at", -1)])
         await db_conn.pending_payments.create_index("binance_transaction_id", unique=True, sparse=True)
+        await db_conn.payment_amount_slots.create_index("expires_at", expireAfterSeconds=0)
+        await db_conn.wallet_ledger.create_index([('user_id',1),('created_at',-1)])
+        await db_conn.wallet_ledger.create_index([('reference',1),('user_id',1)])
         await _ensure_unique_index_safely(
             db_conn.pending_payments,
             [("usdt_transaction_hash", 1)],
@@ -811,7 +814,7 @@ async def post_init(application):
     await db.start_supplier_lookup_refresh()
     await start_poll_watcher(application)
     await start_api_receipt_watcher(application)
-    logger.info("Performance diagnostics build49 enabled for bot updates (slow threshold: 2 seconds).")
+    logger.info("Performance diagnostics build53 enabled for bot updates (slow threshold: 2 seconds).")
     logger.info("✅ Bot started in user-only mode. Use WebAdmin for all admin actions.")
 
 
