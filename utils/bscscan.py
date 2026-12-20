@@ -19,6 +19,9 @@ Why multiple sources?
 from __future__ import annotations
 
 import logging
+import json
+from collections import OrderedDict
+from contextlib import contextmanager
 from contextvars import ContextVar
 import re
 import time
@@ -38,6 +41,40 @@ from config import (
 
 logger = logging.getLogger(__name__)
 _auto_constraints = ContextVar('usdt_auto_constraints', default=(frozenset(), None))
+_provider_scan = ContextVar('usdt_provider_scan', default=None)
+
+
+@contextmanager
+def share_usdt_provider_reads():
+    """Reuse identical provider reads within one background scan, not matches."""
+    token = _provider_scan.set(OrderedDict())
+    try:
+        yield
+    finally:
+        _provider_scan.reset(token)
+
+
+async def _provider_read(key, read):
+    cache = _provider_scan.get()
+    if cache is None:
+        return await read()
+    if key in cache:
+        ok, value = cache[key]
+        cache.move_to_end(key)
+        if ok:
+            return value
+        raise RuntimeError(value)
+    try:
+        value = await read()
+        cache[key] = (True, value)
+        return value
+    except Exception as error:
+        # Avoid retrying an unavailable provider for every pending invoice.
+        cache[key] = (False, str(error))
+        raise
+    finally:
+        if len(cache) > 512:
+            cache.popitem(last=False)
 
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
@@ -363,7 +400,8 @@ async def _details_via_legacy_explorer(
         params["apikey"] = cfg.legacy_api_key
 
     try:
-        data = await _http_get_json(cfg.legacy_base_url, params=params)
+        data = await _provider_read(('get', cfg.legacy_base_url, tuple(sorted(params.items()))),
+                                    lambda: _http_get_json(cfg.legacy_base_url, params=params))
     except Exception as exc:
         error = f"Legacy {cfg.display_name} explorer failed: {exc}"
         logger.warning(error)
@@ -402,7 +440,8 @@ async def _details_via_etherscan_v2(
     }
 
     try:
-        data = await _http_get_json(ETHERSCAN_V2_BASE, params=params)
+        data = await _provider_read(('get', ETHERSCAN_V2_BASE, tuple(sorted(params.items()))),
+                                    lambda: _http_get_json(ETHERSCAN_V2_BASE, params=params))
     except Exception as exc:
         error = f"Etherscan V2 {cfg.display_name} failed: {exc}"
         logger.warning(error)
@@ -436,7 +475,8 @@ async def _details_via_rpc_logs(
 
     for rpc_url in cfg.rpc_urls:
         try:
-            latest_hex = await _rpc_call(rpc_url, "eth_blockNumber", [])
+            latest_hex = await _provider_read(('block', rpc_url),
+                                             lambda: _rpc_call(rpc_url, "eth_blockNumber", []))
             latest_block = int(latest_hex, 16)
         except Exception as exc:
             errors.append(f"{_safe_rpc_name(rpc_url)} blockNumber failed: {exc}")
@@ -482,12 +522,14 @@ async def _scan_rpc_logs_in_chunks(
     end = to_block
     while end >= from_block:
         start = max(from_block, end - cfg.rpc_block_chunk_size + 1)
-        logs = await _rpc_call(rpc_url, "eth_getLogs", [{
+        params = [{
             "address": cfg.contract,
             "fromBlock": hex(start),
             "toBlock": hex(end),
             "topics": [TRANSFER_TOPIC, None, wallet_topic],
-        }])
+        }]
+        logs = await _provider_read(('logs', rpc_url, json.dumps(params, sort_keys=True)),
+                                    lambda: _rpc_call(rpc_url, "eth_getLogs", params))
 
         if not isinstance(logs, list):
             raise RuntimeError(f"unexpected log payload: {logs!r}")
@@ -625,7 +667,8 @@ async def _receipt_block_timestamp(rpc_url: str, block_number) -> int | None:
     if not block_number:
         return None
     try:
-        block = await _rpc_call(rpc_url, "eth_getBlockByNumber", [block_number, False])
+        block = await _provider_read(('timestamp', rpc_url, str(block_number)),
+                                     lambda: _rpc_call(rpc_url, "eth_getBlockByNumber", [block_number, False]))
         if not isinstance(block, dict):
             return None
         return _parse_int(block.get("timestamp"))

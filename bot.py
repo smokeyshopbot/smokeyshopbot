@@ -751,6 +751,7 @@ async def post_init(application):
         )
         await db_conn.orders.create_index([("product_name", 1), ("status", 1), ("created_at", 1)])
         await db_conn.orders.create_index([("status", 1), ("user_id", 1)])
+        await db_conn.orders.create_index([("user_id", 1), ("created_at", -1), ("_id", -1)])
         await db_conn.products.create_index([("name", 1), ("enabled", 1)])
         await db_conn.settings.create_index("key", unique=True)
         await db_conn.sent_notifications.create_index([("sent_at", -1)])

@@ -278,6 +278,8 @@ def _callback_product_key(data: str) -> tuple[str, str]:
 async def _product_from_callback(data: str) -> tuple[str, dict | None]:
     action, value = _callback_product_key(data)
     if action.endswith("_id"):
+        if action in {"product_id", "favorite_buy_id", "favorite_product_id"}:
+            return action, await db.get_catalogue_product(value)
         return action, await db.get_product_for_display(value, by_id=True)
     return action, await db.get_product_for_display(value)
 
@@ -1740,23 +1742,20 @@ async def handle_quantity_input(update: Update, context: ContextTypes.DEFAULT_TY
         return False
 
     product = state["product"]
-    fresh_product = await db.get_product(product["name"])
-    if not fresh_product or fresh_product.get("enabled", True) is False:
-        _shop_flow.pop(user_id, None)
-        await update.message.reply_text(tr(lang, "product_now_unavailable"))
-        return True
-    product = await db.get_effective_product_for_user(fresh_product, user_id) or fresh_product
-
     try:
         qty = int((update.message.text or "").strip())
     except ValueError:
         await update.message.reply_text(tr(lang, "enter_valid_number"))
         return True
 
-    external_supplier_available = bool(product.get("external_supplier_available")) or await db.product_has_external_supplier_fallback(product)
-    stock_count = (await db.get_combined_available_stock_count(product) if external_supplier_available
-                   else await db.get_available_stock_count(product["name"]))
+    fresh_product = await db.get_checkout_product(product)
+    if not fresh_product or fresh_product.get("enabled", True) is False:
+        _shop_flow.pop(user_id, None)
+        await update.message.reply_text(tr(lang, "product_now_unavailable"))
+        return True
     is_preorder = bool(state.get("is_preorder"))
+    product, payment_settings, stock_count, user = await db.get_checkout_context(
+        fresh_product, user_id, preorder=is_preorder, show_wallet=True)
     if is_preorder:
         min_qty, product_max_qty = _get_order_quantity_limits(product, None)
         status = await _preorder_status_for_user(product, user_id)
@@ -1807,11 +1806,9 @@ async def handle_quantity_input(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return True
 
-    payment_settings = await db.get_payment_settings()
     total_inr = round(float(product.get("price_inr") or 0) * qty, 2)
     total_usdt = round(float(product.get("price_usdt") or 0) * qty, 2)
 
-    user = await db.get_user(user_id)
     wallet_inr = float(user.get("wallet_inr", 0.0) if user else 0.0)
     wallet_usdt = float(user.get("wallet_usdt", 0.0) if user else 0.0)
 
@@ -1999,17 +1996,14 @@ async def handle_payment_method_select(update: Update, context: ContextTypes.DEF
         return
 
     product = state["product"]
-    latest_product = await db.get_product(product["name"])
+    latest_product = await db.get_checkout_product(product)
     if not latest_product or latest_product.get("enabled", True) is False:
         _shop_flow.pop(user_id, None)
         await query.edit_message_text(tr(lang, "product_now_unavailable"))
         return
-    product = await db.get_effective_product_for_user(latest_product, user_id) or latest_product
     qty = state["quantity"]
     is_preorder = bool(state.get("is_preorder"))
-    external_supplier_available = bool(product.get("external_supplier_available")) or await db.product_has_external_supplier_fallback(product)
-    stock_count = (await db.get_combined_available_stock_count(product) if external_supplier_available
-                   else await db.get_available_stock_count(product["name"]))
+    product, payment_settings, stock_count, _ = await db.get_checkout_context(latest_product, user_id, preorder=is_preorder)
     if is_preorder:
         min_qty, product_max_qty = _get_order_quantity_limits(product, None)
         status = await _preorder_status_for_user(product, user_id)
@@ -2048,7 +2042,6 @@ async def handle_payment_method_select(update: Update, context: ContextTypes.DEF
         await query.edit_message_text(tr(lang, "sale_price_changed"), reply_markup=InlineKeyboardMarkup([_back_button(lang)]))
         return
 
-    payment_settings = await db.get_payment_settings()
     if not db.payment_method_enabled(payment_settings, method):
         await query.edit_message_text(tr(lang, "method_unavailable"))
         _shop_flow.pop(user_id, None)

@@ -5,8 +5,10 @@ handlers/payment.py — Payment flows: USDT BEP20, UPI, Binance Pay.
 import asyncio
 import logging
 import io
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from telegram import InlineKeyboardMarkup
+from telegram.error import TelegramError
 from utils.button_styles import STYLE_PRIMARY, STYLE_SUCCESS, styled_button
 from telegram.ext import ContextTypes
 from telegram import Update
@@ -25,6 +27,7 @@ from utils.bscscan import (
     get_usdt_network_label,
     get_usdt_required_confirmations,
     normalize_usdt_network,
+    share_usdt_provider_reads,
     public_usdt_error_text,
     extract_usdt_received_amount_from_error,
     verify_usdt_tx_hash_detailed,
@@ -165,13 +168,11 @@ _binance_collection: dict[int, dict] = {}
 _payment_msg_map: dict[str, dict] = {}
 
 # { ref_id: asyncio.Task }
-_usdt_tasks: dict[str, asyncio.Task] = {}
 
 # { ref_id: asyncio.Task }
 _payment_notice_tasks: dict[str, asyncio.Task] = {}
 
 # { ref_id: asyncio.Task }
-_payment_timer_tasks: dict[str, asyncio.Task] = {}
 
 # Single process-wide watcher that scans all waiting BEP20 payments.
 # This is more reliable on hosts where per-payment background tasks can be lost.
@@ -304,15 +305,6 @@ def _manual_verify_unlock_message(pending: dict, lang: str = "en") -> str:
     return tr(lang, "manual_unlocks", minutes=remaining_minutes)
 
 
-def _format_payment_time_left(seconds_left: int | float) -> str:
-    seconds = max(0, int(seconds_left))
-    minutes, seconds = divmod(seconds, 60)
-    if minutes >= 60:
-        hours, minutes = divmod(minutes, 60)
-        return f"{hours}h {minutes:02d}m"
-    return f"{minutes}m {seconds:02d}s"
-
-
 def _payment_expire_at(pending):
     import time as _time
     deadline = pending.get("stock_reservation_expires_at") or pending.get("expires_at")
@@ -322,15 +314,13 @@ def _payment_expire_at(pending):
     return float(pending.get("created_at") or _time.time()) + max(1, PAYMENT_TIMEOUT_MINUTES) * 60
 
 
-def _render_payment_template(template: str, pending: dict | None = None) -> str:
-    import time as _time
-    pending = pending or {}
-    created_at = float(pending.get("created_at") or _time.time())
-    expire_at = _payment_expire_at(pending)
-    remaining = max(0, int(expire_at - _time.time()))
-    return (str(template or "")
-            .replace("{{TIME_LEFT}}", _format_payment_time_left(remaining))
-            .replace("{TIME_LEFT}", _format_payment_time_left(remaining)))
+def _payment_deadline_text(pending, lang):
+    deadline = datetime.fromtimestamp(_payment_expire_at(pending), tz=timezone.utc)
+    return tr(lang, "payment_deadline_utc", deadline=deadline.strftime('%Y-%m-%d %H:%M:%S UTC'))
+
+
+async def _payment_deadline_line(ref_id, lang):
+    return _payment_deadline_text(await db.get_pending_by_ref(ref_id) or {}, lang)
 
 
 async def _try_auto_confirm_before_manual(update: Update, context: ContextTypes.DEFAULT_TYPE, pending: dict) -> bool:
@@ -478,12 +468,12 @@ async def initiate_usdt_payment(
         f"`{usdt_wallet}`\n\n"
         f"{tr(lang, 'usdt_exact_warning')}\n"
         f"{network_line}\n\n"
-        f"{tr(lang, 'time_left')}\n"
+        f"{await _payment_deadline_line(ref_id, lang)}\n"
         f"{tr(lang, 'bot_checks_every', seconds=USDT_VERIFY_INTERVAL)}\n"
         f"{tr(lang, 'confirmations_required', confirmations=required_confirmations)}\n"
         f"{tr(lang, 'manual_if_paid')}"
     )
-    text = _render_payment_template(text_template, {"created_at": __import__('time').time()})
+    text = text_template
     keyboard = InlineKeyboardMarkup([[
         styled_button(tr(lang, "btn_check_payment"), STYLE_SUCCESS, callback_data=f"check_usdt:{ref_id}"),
         styled_button(tr(lang, "btn_manual_verify"), STYLE_PRIMARY, callback_data=f"usdt_manual:{ref_id}"),
@@ -496,46 +486,7 @@ async def initiate_usdt_payment(
 
     _payment_msg_map[ref_id] = {"user_id": user_id, "msg_id": msg.message_id, "chat_id": msg.chat_id}
     await db.set_pending_payment_message(ref_id, msg.chat_id, msg.message_id)
-    await db.set_pending_payment_message_meta(ref_id, kind="text", template=text_template)
     schedule_payment_notice_task(context, ref_id)
-    schedule_payment_timer_task(context, ref_id)
-
-    create_task = getattr(getattr(context, "application", None), "create_task", None)
-    if callable(create_task):
-        task = create_task(_poll_usdt(context, user_id, ref_id, unique_usdt, usdt_wallet, network=network))
-    else:
-        task = asyncio.create_task(_poll_usdt(context, user_id, ref_id, unique_usdt, usdt_wallet, network=network))
-    _usdt_tasks[ref_id] = task
-
-async def _poll_usdt(context, user_id: int, ref_id: str, unique_usdt: float, usdt_wallet: str | None = None, network: str | None = None):
-    """Background polling — checks BSCScan until the configured payment window expires."""
-    interval = max(5, USDT_VERIFY_INTERVAL)
-    attempts = max(1, (PAYMENT_TIMEOUT_MINUTES * 60) // interval)
-    for _ in range(attempts):
-        await asyncio.sleep(interval)
-        pending = await db.get_pending_by_ref(ref_id)
-        if not pending or pending["status"] != "waiting":
-            return
-        try:
-            network_key = normalize_usdt_network(network or _usdt_network_for_pending(pending))
-            wallet = usdt_wallet or await _get_usdt_wallet_for_pending(pending)
-            result = await check_usdt_received_detailed(unique_usdt, wallet_address=wallet, network=network_key)
-            found = result.found
-            if not found:
-                logger.info(
-                    "USDT auto-check pending ref=%s amount=%s reason=%s",
-                    ref_id, unique_usdt, result.short_error_text()
-                )
-        except Exception as exc:
-            logger.exception("USDT auto-check crashed for ref=%s: %s", ref_id, exc)
-            found = False
-        if found:
-            logger.info("USDT payment detected ref=%s amount=%s", ref_id, unique_usdt)
-            await _on_usdt_confirmed(context, user_id, ref_id, result.tx or {})
-            return
-    # Timeout
-    await _expire_payment_session(context.bot, ref_id)
-
 
 async def handle_check_usdt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """'Check Payment' button — verifies pending/expired USDT payments and explains processed states."""
@@ -834,17 +785,7 @@ async def handle_usdt_manual_screenshot(update: Update, context: ContextTypes.DE
     return True
 
 async def _on_usdt_confirmed(context, user_id: int, ref_id: str, transaction: dict | None = None):
-    """Process a detected BEP20 payment exactly once.
-
-    The background auto-check task calls this function too. Do NOT cancel the
-    current task from inside itself; doing that was the reason auto-check could
-    detect a transfer but stop before delivering items / crediting wallet.
-    """
-    current_task = asyncio.current_task()
-    task = _usdt_tasks.pop(ref_id, None)
-    if task and task is not current_task and not task.done():
-        task.cancel()
-
+    """Claim a verified USDT payment and complete it idempotently."""
     # Claim the payment atomically. If another worker/button already claimed it,
     # use the latest row and only retry safe idempotent completion paths.
     if transaction and not await _is_exact_usdt_match(ref_id, "usdt", transaction):
@@ -885,6 +826,7 @@ async def _on_usdt_confirmed(context, user_id: int, ref_id: str, transaction: di
     else:
         # Wallet top-up completion is idempotent and marks the row completed.
         await complete_wallet_load(context.bot, user_id, pending)
+    return True
 
 
 # ───────────────────────── UPI PAYMENT ───────────────────────
@@ -922,10 +864,10 @@ async def initiate_upi_payment(
         f"{tr(lang, 'upi_name', name=upi_name)}\n\n"
         f"{tr(lang, 'upi_scan')}\n"
         f"{tr(lang, 'upi_after_pay')}\n\n"
-        f"{tr(lang, 'time_left')}\n"
+        f"{await _payment_deadline_line(ref_id, lang)}\n"
         f"{tr(lang, 'screenshot_required')}"
     )
-    caption = _render_payment_template(caption_template, {"created_at": __import__('time').time()})
+    caption = caption_template
     keyboard = InlineKeyboardMarkup([[
         styled_button(tr(lang, "btn_ive_paid"), STYLE_SUCCESS, callback_data=f"upi_paid:{ref_id}")
     ]])
@@ -937,16 +879,12 @@ async def initiate_upi_payment(
 
     if qr_bytes:
         msg = await context.bot.send_photo(chat_id, photo=qr_bytes, caption=caption, parse_mode="Markdown", reply_markup=keyboard)
-        kind = "caption"
     else:
         msg = await context.bot.send_message(chat_id, caption, parse_mode="Markdown", reply_markup=keyboard)
-        kind = "text"
 
     _payment_msg_map[ref_id] = {"user_id": user_id, "msg_id": msg.message_id, "chat_id": chat_id}
     await db.set_pending_payment_message(ref_id, chat_id, msg.message_id)
-    await db.set_pending_payment_message_meta(ref_id, kind=kind, template=caption_template)
     schedule_payment_notice_task(context, ref_id)
-    schedule_payment_timer_task(context, ref_id)
 
 async def handle_upi_paid_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1061,11 +999,11 @@ async def initiate_binance_payment(
         f"{tr(lang, 'binance_name', name=binance_pay_name)}\n\n"
         f"{tr(lang, 'binance_steps', pay_id=binance_pay_id)}\n\n"
         f"{tr(lang, 'binance_no_round')}\n"
-        f"{tr(lang, 'time_left')}\n"
+        f"{await _payment_deadline_line(ref_id, lang)}\n"
         f"{tr(lang, 'bot_checks_every', seconds=USDT_VERIFY_INTERVAL)}\n"
         f"{tr(lang, 'manual_if_paid')}"
     )
-    text = _render_payment_template(text_template, {"created_at": __import__('time').time()})
+    text = text_template
     keyboard = InlineKeyboardMarkup([[
         styled_button(tr(lang, "btn_check_payment"), STYLE_SUCCESS, callback_data=f"check_binance:{ref_id}"),
         styled_button(tr(lang, "btn_manual_verify"), STYLE_PRIMARY, callback_data=f"binance_paid:{ref_id}"),
@@ -1079,9 +1017,7 @@ async def initiate_binance_payment(
     msg = await context.bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=keyboard)
     _payment_msg_map[ref_id] = {"user_id": user_id, "msg_id": msg.message_id, "chat_id": chat_id}
     await db.set_pending_payment_message(ref_id, chat_id, msg.message_id)
-    await db.set_pending_payment_message_meta(ref_id, kind="text", template=text_template)
     schedule_payment_notice_task(context, ref_id)
-    schedule_payment_timer_task(context, ref_id)
 
 async def _check_binance_pending_payment(pending: dict):
     used_ids = await db.get_used_binance_transaction_ids()
@@ -1881,72 +1817,6 @@ async def complete_wallet_load(bot, user_id: int, pending: dict):
 
 # ───────────────────── PAYMENT REMINDERS / EXPIRY ─────────────────────
 
-def schedule_payment_timer_task(context_or_application, ref_id: str):
-    """Update the original payment message countdown in-place."""
-    if not ref_id:
-        return
-    existing = _payment_timer_tasks.get(ref_id)
-    if existing and not existing.done():
-        return
-    create_task = getattr(context_or_application, "create_task", None)
-    coro = _payment_timer_worker(context_or_application, ref_id)
-    if callable(create_task):
-        _payment_timer_tasks[ref_id] = create_task(coro)
-    else:
-        _payment_timer_tasks[ref_id] = asyncio.create_task(coro)
-
-
-async def _payment_timer_worker(context_or_application, ref_id: str):
-    import time as _time
-    last_text = None
-    try:
-        while True:
-            pending = await db.get_pending_by_ref(ref_id)
-            if not pending or pending.get("status") != "waiting":
-                return
-            template = str(pending.get("payment_message_template") or "")
-            chat_id = pending.get("payment_chat_id")
-            msg_id = pending.get("payment_msg_id")
-            if not template or not chat_id or not msg_id:
-                return
-            created_at = float(pending.get("created_at") or _time.time())
-            expire_at = _payment_expire_at(pending)
-            remaining = max(0, int(expire_at - _time.time()))
-            text = _render_payment_template(template, pending)
-            if text != last_text:
-                try:
-                    kind = str(pending.get("payment_message_kind") or "text")
-                    markup = _payment_keyboard_for_pending(pending)
-                    if kind == "caption":
-                        await context_or_application.bot.edit_message_caption(
-                            chat_id=chat_id,
-                            message_id=msg_id,
-                            caption=text,
-                            parse_mode="Markdown",
-                            reply_markup=markup,
-                        )
-                    else:
-                        await context_or_application.bot.edit_message_text(
-                            chat_id=chat_id,
-                            message_id=msg_id,
-                            text=text,
-                            parse_mode="Markdown",
-                            reply_markup=markup,
-                        )
-                    last_text = text
-                except Exception as exc:
-                    logger.info("Could not update payment countdown ref=%s: %s", ref_id, exc)
-            if remaining <= 0:
-                return
-            await asyncio.sleep(min(60, max(5, remaining)))
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.exception("Payment countdown worker crashed for ref=%s: %s", ref_id, exc)
-    finally:
-        _payment_timer_tasks.pop(ref_id, None)
-
-
 def schedule_payment_notice_task(context_or_application, ref_id: str):
     """Schedule 20-minute reminder and payment-window expiry notice."""
     if not ref_id:
@@ -1962,6 +1832,32 @@ def schedule_payment_notice_task(context_or_application, ref_id: str):
         _payment_notice_tasks[ref_id] = asyncio.create_task(coro)
 
 
+async def _replace_legacy_payment_countdown(bot, pending):
+    """Switch already-open countdown messages to their fixed deadline once."""
+    template = pending.get("payment_message_template")
+    chat_id, message_id = pending.get("payment_chat_id"), pending.get("payment_msg_id")
+    if not template or not chat_id or not message_id:
+        return
+    lang = pending.get("language") or "en"
+    old = tr(lang, "time_left")
+    if old not in template:
+        return
+    text = template.replace(old, _payment_deadline_text(pending, lang))
+    params = {"chat_id": chat_id, "message_id": message_id, "parse_mode": "Markdown",
+              "reply_markup": _payment_keyboard_for_pending(pending)}
+    try:
+        if pending.get("payment_message_kind") == "caption":
+            await bot.edit_message_caption(caption=text, **params)
+        else:
+            await bot.edit_message_text(text=text, **params)
+    except TelegramError as error:
+        if "message is not modified" not in str(error).lower():
+            return  # A missing or uneditable message must not stop reminders or expiry.
+    await db.get_db().pending_payments.update_one(
+        {"ref_id": pending["ref_id"], "status": "waiting", "payment_message_template": template},
+        {"$unset": {"payment_message_template": ""}})
+
+
 async def _payment_notice_worker(context_or_application, ref_id: str):
     """Send reminder after PAYMENT_REMINDER_MINUTES and expire after PAYMENT_TIMEOUT_MINUTES.
 
@@ -1971,6 +1867,7 @@ async def _payment_notice_worker(context_or_application, ref_id: str):
     import time as _time
 
     try:
+        first = True
         while True:
             pending = await db.get_pending_by_ref(ref_id)
             if not pending or pending.get("status") != "waiting":
@@ -1980,9 +1877,16 @@ async def _payment_notice_worker(context_or_application, ref_id: str):
             now = _time.time()
             reminder_at = min(created_at + max(1, PAYMENT_REMINDER_MINUTES) * 60, _payment_expire_at(pending))
             expire_at = _payment_expire_at(pending)
+            if first and now < expire_at:
+                first = False
+                try:
+                    await _replace_legacy_payment_countdown(context_or_application.bot, pending)
+                except Exception:
+                    logger.exception("Could not update legacy payment deadline ref=%s", ref_id)
+                now = _time.time()
 
             if now < reminder_at:
-                await asyncio.sleep(min(reminder_at - now, 60))
+                await asyncio.sleep(reminder_at - now)
                 continue
 
             if not pending.get("reminder_sent_at") and now < expire_at:
@@ -1992,7 +1896,7 @@ async def _payment_notice_worker(context_or_application, ref_id: str):
 
             now = _time.time()
             if now < expire_at:
-                await asyncio.sleep(min(expire_at - now, 60))
+                await asyncio.sleep(expire_at - now)
                 continue
 
             await _expire_payment_session(context_or_application.bot, ref_id)
@@ -2043,10 +1947,6 @@ async def _expire_payment_session(bot, ref_id: str):
         return
 
     _payment_notice_tasks.pop(ref_id, None)
-    timer_task = _payment_timer_tasks.pop(ref_id, None)
-    if timer_task and not timer_task.done():
-        timer_task.cancel()
-    _usdt_tasks.pop(ref_id, None)
 
     if expired.get("pay_type") == "order":
         await db.update_order_status(ref_id, "expired")
@@ -2124,7 +2024,6 @@ async def resume_pending_payment_notices(application):
         if not ref_id:
             continue
         schedule_payment_notice_task(application, ref_id)
-        schedule_payment_timer_task(application, ref_id)
         count += 1
     if count:
         logger.info("Resumed payment reminder/expiry tasks: %s", count)
@@ -2219,14 +2118,7 @@ async def _stale_unpaid_expiry_watcher(application):
 
 
 async def start_usdt_global_watcher(application):
-    """Start one durable BEP20 watcher for all pending USDT payments.
-
-    Per-payment tasks are still kept as a fast path, but this global watcher is
-    the safety net that makes auto-verification work without the user pressing
-    Check Payment. It scans the database every USDT_VERIFY_INTERVAL seconds,
-    detects confirmed transfers, then calls the same completion logic used by
-    the Check Payment button.
-    """
+    """Start one durable watcher for both USDT networks and all waiting invoices."""
     global _usdt_global_watcher_task
 
     if _usdt_global_watcher_task and not _usdt_global_watcher_task.done():
@@ -2241,7 +2133,8 @@ async def _usdt_global_watcher(application):
 
     while True:
         try:
-            await _scan_waiting_usdt_payments(application)
+            with share_usdt_provider_reads():
+                await _scan_waiting_usdt_payments(application)
             await _recover_confirmed_usdt_payments(application)
         except asyncio.CancelledError:
             raise
@@ -2290,7 +2183,14 @@ async def _scan_waiting_usdt_payments(application):
             continue
 
         logger.info("✅ Global BEP20 watcher detected payment ref=%s amount=%s", ref_id, unique_usdt)
-        await _on_usdt_confirmed(application, int(user_id), ref_id, result.tx or {})
+        transaction = result.tx or {}
+        try:
+            if await _on_usdt_confirmed(application, int(user_id), ref_id, transaction):
+                tx_hash = str(transaction.get("hash") or transaction.get("txhash") or "").lower()
+                if tx_hash:
+                    used_hashes.add(tx_hash)
+        except Exception:
+            logger.exception("Could not complete an auto-verified USDT payment ref=%s", ref_id)
 
 
 async def _recover_confirmed_usdt_payments(application):
@@ -2315,36 +2215,11 @@ async def _recover_confirmed_usdt_payments(application):
 
 
 async def resume_pending_usdt_payments(application):
-    """Restart auto-verification tasks and recover confirmed BEP20 payments.
+    """Recover confirmed USDT payments at startup.
 
-    Waiting rows get a polling worker again after restart. Confirmed rows from
-    older/crashed runs are safely completed so the user does not need to press
-    Check Payment manually.
+    The global watcher scans all waiting rows after startup, including those
+    created on the website. Reminder/expiry tasks are resumed separately.
     """
-    rows = await db.get_all_pending_usdt()
-    # pending_payments.created_at uses time.time(), not loop time.
-    import time as _time
-    wall_now = _time.time()
-    started = 0
-    expired = 0
-
-    for pending in rows:
-        ref_id = pending.get("ref_id")
-        unique_usdt = pending.get("unique_usdt")
-        user_id = pending.get("user_id")
-        if not ref_id or not unique_usdt or not user_id:
-            continue
-        if wall_now >= _payment_expire_at(pending):
-            await _expire_payment_session(application.bot, ref_id)
-            expired += 1
-            continue
-        if ref_id in _usdt_tasks and not _usdt_tasks[ref_id].done():
-            continue
-        _usdt_tasks[ref_id] = application.create_task(
-            _poll_usdt(application, int(user_id), ref_id, float(unique_usdt), await _get_usdt_wallet_for_pending(pending), network=_usdt_network_for_pending(pending))
-        )
-        started += 1
-
     recovered = 0
     for pending in await db.get_confirmed_usdt_payments_needing_completion():
         ref_id = pending.get("ref_id")
@@ -2362,11 +2237,8 @@ async def resume_pending_usdt_payments(application):
             application.create_task(complete_order(application.bot, int(user_id), ref_id))
             recovered += 1
 
-    if started or expired or recovered:
-        logger.info(
-            "Resumed USDT auto-check tasks: started=%s expired=%s recovered=%s",
-            started, expired, recovered
-        )
+    if recovered:
+        logger.info("Resuming %s confirmed USDT payments.", recovered)
 
 
 async def start_binance_global_watcher(application):
@@ -2488,9 +2360,6 @@ async def _delete_payment_msg_by_bot(bot, ref_id: str):
     lets us still clean up the message when the user presses Check Payment later
     or when a paid pending-stock order is delivered after admin adds stock.
     """
-    timer_task = _payment_timer_tasks.pop(ref_id, None)
-    if timer_task and not timer_task.done():
-        timer_task.cancel()
 
     info = _payment_msg_map.pop(ref_id, None)
 

@@ -55,14 +55,15 @@ async def _results(update, keyword, page=0):
         _search_flow[uid] = {"awaiting": True}
         return
     products = [product for product in await db.get_all_products_with_availability() if matches(product, keyword, lang)]
-    products = await db.apply_effective_prices_to_products_for_user(products, uid)
-    settings = await db.get_payment_settings()
-    pages = max(1, (len(products) + PAGE_SIZE - 1) // PAGE_SIZE)
+    count = len(products)
+    pages = max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(max(page, 0), pages - 1)
+    visible = await db.apply_effective_prices_to_products_for_user(products[page * PAGE_SIZE:(page + 1) * PAGE_SIZE], uid)
+    settings = await db.get_payment_settings()
     label, callback = _product_helpers()
     rows = [[styled_button(label(product, settings, lang), product_stock_style(product),
                            callback_data=callback("product", product))]
-            for product in products[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+            for product in visible]
     navigation = []
     if page: navigation.append(styled_button(tr(lang, "btn_prev"), STYLE_PRIMARY, callback_data=f"search:page:{page - 1}"))
     if page + 1 < pages: navigation.append(styled_button(tr(lang, "btn_next"), STYLE_PRIMARY, callback_data=f"search:page:{page + 1}"))
@@ -70,7 +71,7 @@ async def _results(update, keyword, page=0):
     rows.append([styled_button(tr(lang, "search_again"), STYLE_PRIMARY, callback_data="search:new")])
     rows.append([styled_button(tr(lang, "btn_back_shop"), STYLE_BACK, callback_data="nav:shop")])
     _search_flow[uid] = {"awaiting": False, "keyword": keyword}
-    text = tr(lang, "search_results", keyword=keyword, count=len(products), page=page + 1, pages=pages) if products else tr(lang, "search_empty", keyword=keyword)
+    text = tr(lang, "search_results", keyword=keyword, count=count, page=page + 1, pages=pages) if count else tr(lang, "search_empty", keyword=keyword)
     await _display(update, text, InlineKeyboardMarkup(rows))
 
 

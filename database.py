@@ -390,14 +390,18 @@ def _history_date_sort_expr(field_name: str = "created_at") -> dict:
     }
 
 
-def _newest_history_pipeline(match: dict, *, skip: int = 0, limit: int = 20, date_field: str = "created_at") -> list[dict]:
+def _newest_history_pipeline(match: dict, *, skip: int = 0, limit: int = 20, date_field: str = "created_at",
+                             legacy_dates: bool = True) -> list[dict]:
     """Newest-first pipeline used by user-facing history pages."""
     safe_skip = max(0, int(skip or 0))
     safe_limit = max(1, min(int(limit or 20), 100))
-    return [
-        {"$match": match},
-        {"$addFields": {"_history_sort_at": _history_date_sort_expr(date_field)}},
-        {"$sort": {"_history_sort_at": -1, "_id": -1}},
+    stages = [{"$match": match}]
+    sort_key = date_field
+    if legacy_dates:
+        sort_key = "_history_sort_at"
+        stages.append({"$addFields": {sort_key: _history_date_sort_expr(date_field)}})
+    return [*stages,
+        {"$sort": {sort_key: -1, "_id": -1}},
         {"$skip": safe_skip},
         {"$limit": safe_limit},
         {"$project": {"_history_sort_at": 0}},
@@ -1321,10 +1325,31 @@ async def get_product_for_display(value, *, by_id=False):
     return rows[0] if rows else None
 
 
+async def get_catalogue_product(value):
+    """Browse using a recent catalogue row, while checkout still reads fresh."""
+    key = ('catalogue', id(get_db()), False)
+    row = _DISPLAY_CACHE.pick(key, lambda rows: next((p for p in rows if str(p['_id']) == value), None))
+    return row if row is not None else await get_product_for_display(value, by_id=True)
+
+
+async def get_checkout_product(product):
+    """Read fresh price and stock count without downloading stock credentials."""
+    oid = product.get('_id')
+    if oid is None:
+        return await get_product_for_display(product['name'])
+    row = await get_product_for_display(oid, by_id=True)
+    return row if row and _product_name_key(row['name']) == _product_name_key(product['name']) else None
+
+
 @timed('product_screen_reads')
 async def get_product_display_context(product, user_id):
     seen = current_upserts()
     user = dict(seen[user_id]) if seen is not None and user_id in seen else await get_user(user_id)
+    if "available_stock" in product and "pending_stock_quantity" in product:
+        custom, payment = await asyncio.gather(
+            get_user_product_custom_price(user_id, product['name']), get_payment_settings())
+        price = apply_effective_price_to_product(product, user or {'user_id': user_id}, custom)
+        return price, payment, product['available_stock']
     custom, payment, pending, external = await asyncio.gather(
         get_user_product_custom_price(user_id, product['name']), get_payment_settings(),
         get_pending_stock_quantity(product['name']),
@@ -1332,6 +1357,30 @@ async def get_product_display_context(product, user_id):
     priced = apply_effective_price_to_product(product, user or {'user_id': user_id}, custom)
     available = max(0, int(product.get('actual_stock') or 0) + external - pending)
     return priced, payment, available
+
+
+@timed('checkout_screen_reads')
+async def get_checkout_context(product, user_id, *, preorder=False, show_wallet=False):
+    async def profile():
+        if not show_wallet:
+            return known_user or await get_db().users.find_one({"user_id": user_id}, {"pricing_group": 1})
+        # A per-update membership/profile entry is not a wallet balance snapshot.
+        return await get_db().users.find_one({"user_id": user_id},
+                                             {"pricing_group": 1, "wallet_inr": 1, "wallet_usdt": 1})
+
+    async def available():
+        if preorder:
+            return 0  # Preorders use backorder capacity rather than stock on hand.
+        pending, external = await asyncio.gather(get_pending_stock_quantity(product['name']),
+                                                  get_external_supplier_available_stock(product))
+        return max(0, int(product.get('actual_stock') or 0) + external - pending)
+
+    seen = current_upserts()
+    known_user = dict(seen[user_id]) if seen is not None and user_id in seen else None
+    user, custom, payment, stock = await asyncio.gather(
+        profile(), get_user_product_custom_price(user_id, product['name']), get_payment_settings(), available())
+    user = user or {'user_id': user_id}
+    return apply_effective_price_to_product(product, user, custom), payment, stock, user
 
 
 async def get_product_by_id(product_id: str) -> Optional[dict]:
@@ -2926,14 +2975,7 @@ async def get_user_orders(user_id: int, limit: int = 20, skip: int = 0) -> list[
     Replacement deliveries are shown separately in /replacements so normal
     order history does not get mixed with replacement history.
     """
-    safe_limit = max(1, min(int(limit or 20), 100))
-    return await get_db().orders.aggregate(
-        _newest_history_pipeline(
-            {"user_id": user_id, "is_replacement": {"$ne": True}},
-            skip=skip,
-            limit=safe_limit,
-        )
-    ).to_list(length=safe_limit)
+    return await _user_orders_page({"user_id": user_id, "is_replacement": {"$ne": True}}, skip, limit)
 
 
 async def count_user_orders(user_id: int) -> int:
@@ -2943,14 +2985,16 @@ async def count_user_orders(user_id: int) -> int:
 
 async def get_user_replacement_orders(user_id: int, limit: int = 20, skip: int = 0) -> list[dict]:
     """Return newest replacement deliveries belonging to one user."""
+    return await _user_orders_page({"user_id": user_id, "is_replacement": True}, skip, limit)
+
+
+async def _user_orders_page(scope, skip, limit):
     safe_limit = max(1, min(int(limit or 20), 100))
-    return await get_db().orders.aggregate(
-        _newest_history_pipeline(
-            {"user_id": user_id, "is_replacement": True},
-            skip=skip,
-            limit=safe_limit,
-        )
-    ).to_list(length=safe_limit)
+    orders = get_db().orders
+    legacy = await orders.find_one({'$and': [scope, {'$or': [
+        {'created_at': {'$type': 'string'}}, {'created_at': {'$type': 'number'}}]}]}, {'_id': 1})
+    return await orders.aggregate(_newest_history_pipeline(scope, skip=skip, limit=safe_limit,
+                                   legacy_dates=bool(legacy))).to_list(length=safe_limit)
 
 
 async def count_user_replacement_orders(user_id: int) -> int:
