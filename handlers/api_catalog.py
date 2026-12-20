@@ -4,10 +4,10 @@ from utils.product_emojis import label as product_emoji_label
 import re
 
 import database as db
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
 from telegram.error import BadRequest
 from utils.i18n import tr
-from utils.button_styles import STYLE_BACK, styled_button
+from utils.button_styles import STYLE_BACK, STYLE_PRIMARY, styled_button
 
 PAGE_SIZE = 6
 
@@ -53,11 +53,11 @@ async def display(update, context, page=0):
         text = '\n'.join(lines)
         navigation = []
         if page:
-            navigation.append(InlineKeyboardButton(tr(lang, 'btn_prev'), callback_data=f'api_catalog:page:{page-1}'))
+            navigation.append(styled_button(tr(lang, 'btn_prev'), STYLE_PRIMARY, callback_data=f'api_catalog:page:{page-1}'))
         if page + 1 < pages:
-            navigation.append(InlineKeyboardButton(tr(lang, 'btn_next'), callback_data=f'api_catalog:page:{page+1}'))
+            navigation.append(styled_button(tr(lang, 'btn_next'), STYLE_PRIMARY, callback_data=f'api_catalog:page:{page+1}'))
         rows = [navigation] if navigation else []
-        rows.extend([[InlineKeyboardButton(tr(lang, 'api_catalog_refresh'), callback_data=f'api_catalog:page:{page}')],
+        rows.extend([[styled_button(tr(lang, 'api_catalog_refresh'), STYLE_PRIMARY, callback_data=f'api_catalog:page:{page}')],
                      [styled_button(tr(lang, 'api_title_plain'), STYLE_BACK, callback_data='nav:api')]])
     markup = InlineKeyboardMarkup(rows) if rows else None
     if update.callback_query:

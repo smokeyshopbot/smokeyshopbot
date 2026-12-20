@@ -7,7 +7,8 @@ import time
 import re
 
 import database as db
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
+from utils.button_styles import STYLE_PRIMARY, STYLE_SUCCESS, styled_button
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import ApplicationHandlerStop
 from utils.channel_gate_settings import channel_gate_enabled, chat_member_is_joined, validate_channel_settings, required_chats
@@ -47,10 +48,10 @@ def _keyboard(settings, lang, enabled, unavailable=False):
         for chat in settings.get('join_targets', []):
             label = (chat.get('button_text_es') if lang == 'es' else '') or chat.get('button_text')
             label = label or tr(lang, 'btn_join_channel' if chat.get('primary') else 'btn_join_chat')
-            rows.append([InlineKeyboardButton(label, url=chat['join_url'])])
-    rows.append([InlineKeyboardButton(tr(lang, "btn_retry_channel_check" if unavailable else "btn_check_channel_join"), callback_data=CALLBACK_PREFIX + "check")])
+            rows.append([styled_button(label, STYLE_SUCCESS, url=chat['join_url'])])
+    rows.append([styled_button(tr(lang, "btn_retry_channel_check" if unavailable else "btn_check_channel_join"), STYLE_PRIMARY if unavailable else STYLE_SUCCESS, callback_data=CALLBACK_PREFIX + "check")])
     if len(enabled) > 1:
-        rows.append([InlineKeyboardButton(LANGUAGE_NAMES[code], callback_data=CALLBACK_PREFIX + "language:" + code) for code in enabled])
+        rows.append([styled_button(LANGUAGE_NAMES[code], STYLE_PRIMARY, callback_data=CALLBACK_PREFIX + "language:" + code) for code in enabled])
     return InlineKeyboardMarkup(rows)
 
 

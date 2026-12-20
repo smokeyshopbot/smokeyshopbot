@@ -7,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from pymongo import ReturnDocument
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
+from utils.button_styles import STYLE_PRIMARY, styled_button
 from telegram.ext import ApplicationHandlerStop
 
 import database as db
@@ -114,7 +115,7 @@ async def _process(message, user, bot_token, state, *, command=None, args=(), co
         button = 'Abrir la tienda' if es else 'Open shop'
         await reply('Enter the 4-digit code here. If you don’t have it yet, tap Open shop, then Show my code. Reply with just the four digits.',
                     'Escribe aquí el código de 4 dígitos. Si aún no lo tienes, pulsa Abrir la tienda y luego Mostrar mi código. Responde solo con los cuatro dígitos.',
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(button, url=url)]]))
+                    reply_markup=InlineKeyboardMarkup([[styled_button(button, STYLE_PRIMARY, url=url)]]))
         return
     if not CODE.fullmatch(code or ''):
         await reply('Enter exactly four digits, as shown on the website.',

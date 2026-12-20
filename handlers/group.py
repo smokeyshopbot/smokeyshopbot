@@ -5,7 +5,8 @@ import re
 import time
 
 import database as db
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
+from utils.button_styles import STYLE_PRIMARY, styled_button
 from telegram.error import TelegramError
 
 from utils.channel_gate_settings import required_chats, validate_channel_settings
@@ -73,4 +74,4 @@ async def cmd_group(update, context):
     shown = '@' + path if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{4,31}', path) else link
     text = tr(lang, 'stock_group_title') + '\n\n<code>' + html.escape(shown) + '</code>\n\n' + tr(lang, 'stock_group_description')
     await update.effective_message.reply_text(text, parse_mode='HTML',
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, 'btn_stock_group'), url=link)]]))
+        reply_markup=InlineKeyboardMarkup([[styled_button(tr(lang, 'btn_stock_group'), STYLE_PRIMARY, url=link)]]))
