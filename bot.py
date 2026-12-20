@@ -53,10 +53,12 @@ from utils.telegram_request import WarmTelegramRequest
 
 from handlers.polls import handle_poll_answer, handle_survey_callback, start_poll_watcher
 from handlers.api_receipts import start_api_receipt_watcher, stop_background_services
+from handlers.web_login import (COMMAND as WEB_LOGIN_COMMAND, NUMERIC_REPLY as WEB_LOGIN_REPLY,
+                                handle as handle_web_login)
 from handlers.channel_gate import require_channel_membership, handle_channel_gate_action, handle_membership_update, start_membership_cache_refresh
 from handlers.group import cmd_group
 from handlers.api_catalog import cmd_api_products, handle_api_catalog
-from utils.update_processor import OrderedUserProcessor
+from utils.update_processor import OrderedUserProcessor, SHOP_SLOW_SECONDS, shopping_action
 from utils.performance import current as performance_current, Profile as PerformanceProfile
 from utils.update_context import upserts, UpdateCache
 from handlers.search import cmd_search, handle_search_callback, handle_search_input, clear_search_flow
@@ -486,6 +488,8 @@ async def clear_input_flows_on_new_command_or_navigation(update: Update, context
         "wallet_currency:", "report:", "api:", "channel_gate:")))
     if coupon_state is not None and (is_command or is_navigation):
         coupon_state.pop("coupon_waiting", None)
+    if coupon_state is not None and (is_command or update.callback_query):
+        coupon_state.pop("website_login_waiting", None)
 
     if update.message and update.message.text and update.message.text.strip().startswith("/"):
         command_name = _command_name_from_text(update.message.text)
@@ -814,7 +818,7 @@ async def post_init(application):
     await db.start_supplier_lookup_refresh()
     await start_poll_watcher(application)
     await start_api_receipt_watcher(application)
-    logger.info("Performance diagnostics build54 enabled for bot updates (slow threshold: 2 seconds).")
+    logger.info("Bot timing logs enabled (Shop/product: %.2fs; other updates: 2s).", SHOP_SLOW_SECONDS)
     logger.info("✅ Bot started in user-only mode. Use WebAdmin for all admin actions.")
 
 
@@ -845,11 +849,12 @@ class CoordinatedApplication(Application):
             upserts.reset(token)
             performance_current.reset(performance_token)
             elapsed = time.monotonic() - started_at
-            if elapsed > 2:
+            action = shopping_action(update) if elapsed >= SHOP_SLOW_SECONDS else None
+            if action or elapsed > 2:
                 stages = '; '.join(f'{name} max={peak:.2f}s/{count} calls' for name, (total, count, peak) in
                     sorted(profile.timings.items(), key=lambda item: item[1][2], reverse=True)[:8])
-                logger.warning('Slow bot update %s: %.2fs; MongoDB %s commands / %.2fs, slowest %s %.2fs. Stages: %s',
-                    getattr(update, 'update_id', None), elapsed, performance.commands, performance.database_seconds,
+                logger.warning('Slow bot update %s (%s): %.2fs; MongoDB %s commands / %.2fs, slowest %s %.2fs. Stages: %s',
+                    getattr(update, 'update_id', None), action or 'other', elapsed, performance.commands, performance.database_seconds,
                     performance.slowest[0] or 'none', performance.slowest[1], stages or 'handler processing')
 
 
@@ -869,6 +874,9 @@ def main():
 
     app.add_error_handler(log_runtime_error)
     app.add_handler(ChatMemberHandler(handle_membership_update, ChatMemberHandler.CHAT_MEMBER), group=-5)
+    # Website sign-in is separate from shopping. The handler checks private chat and blocked status.
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE &
+                                   (filters.Regex(WEB_LOGIN_COMMAND) | filters.Regex(WEB_LOGIN_REPLY)), handle_web_login), group=-5)
     # Private-chat routing and required memberships run before shop actions.
     app.add_handler(MessageHandler(filters.ALL, require_channel_membership), group=-4)
     app.add_handler(CallbackQueryHandler(require_channel_membership), group=-4)

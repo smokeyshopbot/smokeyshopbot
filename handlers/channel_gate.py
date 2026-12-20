@@ -12,6 +12,7 @@ from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import ApplicationHandlerStop
 from utils.channel_gate_settings import channel_gate_enabled, chat_member_is_joined, validate_channel_settings, required_chats
 from utils.i18n import LANGUAGE_NAMES, normalize_lang, tr
+from utils.update_context import timed
 
 logger = logging.getLogger(__name__)
 CALLBACK_PREFIX = "channel_gate:"
@@ -95,7 +96,8 @@ async def handle_membership_update(update, context):
         key = (channel, uid)
         cache.pop(key, None)
         # A newer membership event must not be overwritten by an older RPC.
-        if context.bot_data.get('channel_membership_inflight', {}).get(key):
+        task = context.bot_data.get('channel_membership_inflight', {}).get(key)
+        if task and not task.done():
             context.bot_data.setdefault('channel_membership_revisions', {})[key] = (
                 time.monotonic_ns(), chat_member_is_joined(event.new_chat_member))
     # Telegram's leave/join events invalidate the cached status immediately.
@@ -111,13 +113,32 @@ async def _check_membership(context, settings, user_id, force=False, refresh=Fal
         cache.pop(key, None)
     if context.bot_data.get("channel_membership_retry_until", 0) > time.monotonic():
         return None
-    channel_id = settings["required_channel_id"]
+    inflight = context.bot_data.setdefault('channel_membership_inflight', {})
+    task = inflight.get(key)
+    if task is None:
+        revisions = context.bot_data.setdefault('channel_membership_revisions', {})
+        task = asyncio.create_task(_fetch_membership(context, settings, key, revisions.get(key)))
+        inflight[key] = task
+
+        def done(finished):
+            if inflight.get(key) is finished:
+                inflight.pop(key, None)
+                revisions.pop(key, None)
+            if not finished.cancelled():
+                finished.exception()
+        task.add_done_callback(done)
+    # A tap can share the background refresh even if the old result just expired.
+    # Cancelling one waiter must not cancel the shared Telegram request.
+    return await asyncio.shield(task)
+
+
+async def _fetch_membership(context, settings, key, revision):
+    channel, user_id = key
+    cache = context.bot_data['channel_membership_cache']
+    revisions = context.bot_data['channel_membership_revisions']
+    channel_id = channel
     if channel_id.startswith("-"):
         channel_id = int(channel_id)
-    inflight = context.bot_data.setdefault('channel_membership_inflight', {})
-    revisions = context.bot_data.setdefault('channel_membership_revisions', {})
-    revision = revisions.get(key)
-    inflight[key] = inflight.get(key, 0) + 1
     try:
         loop = asyncio.get_running_loop()
         guard = context.bot_data.get('channel_membership_semaphore')
@@ -149,11 +170,6 @@ async def _check_membership(context, settings, user_id, force=False, refresh=Fal
         logger.warning("Channel membership checks temporarily rate limited by Telegram.")
     except TelegramError as error:
         logger.warning("Channel membership check failed (%s). Check channel ID and bot admin access.", type(error).__name__)
-    finally:
-        inflight[key] -= 1
-        if not inflight[key]:
-            inflight.pop(key, None)
-            revisions.pop(key, None)
     return None
 
 
@@ -177,10 +193,13 @@ async def refresh_recent_memberships(context):
     ahead = min(10, max(0.5, _ttl(raw) / 3))
     due = sorted([(key, value) for key, value in cache.items() if key in recent and value[0] <= current + ahead],
                  key=lambda row: row[1][0])[:4]
-    for key, _ in due:
-        await _check_membership(context, settings_by_id[key[0]], key[1], force=True, refresh=True)
+    # At most two background requests at once, leaving room for incoming taps
+    # in the same four-slot Telegram membership pool.
+    for start in range(0, len(due), 2):
         if context.bot_data.get('channel_membership_retry_until', 0) > time.monotonic():
             break
+        await asyncio.gather(*(_check_membership(context, settings_by_id[key[0]], key[1], force=True, refresh=True)
+                               for key, _ in due[start:start + 2]))
 
 
 async def start_membership_cache_refresh(application):
@@ -198,6 +217,16 @@ async def start_membership_cache_refresh(application):
                 logger.warning('Background membership refresh failed (%s).', type(error).__name__)
             await asyncio.sleep(1)
     application.bot_data['channel_membership_refresh_task'] = asyncio.create_task(worker())
+
+
+@timed('membership_checks')
+async def _check_required_chats(context, raw_settings, user_id, force):
+    chats = required_chats(raw_settings)
+    checks = await asyncio.gather(*(_check_membership(context, {
+        'required_channel_id': chat['chat_id'],
+        'required_channel_cache_seconds': raw_settings.get('required_channel_cache_seconds', 30)},
+        user_id, force=force) for chat in chats))
+    return chats, checks
 
 
 async def require_channel_membership(update, context):
@@ -220,8 +249,6 @@ async def require_channel_membership(update, context):
     if not channel_gate_enabled(raw_settings.get("required_channel_enabled")):
         return
     saved_user = await db.upsert_user(user.id, user.username or "")
-    enabled = await db.get_enabled_languages()
-    lang = await _language(update, saved_user, enabled)
     query = update.callback_query
     data = str(query.data or "") if query else ""
     language_choice = None
@@ -229,7 +256,11 @@ async def require_channel_membership(update, context):
         language_choice = data[len(CALLBACK_PREFIX + "language:"):]
     elif data.startswith("lang:"):
         language_choice = data[len("lang:"):]
-    if language_choice in enabled:
+    # Already joined shoppers do not need language settings just to pass the
+    # gate. Load them here only for explicit language changes or a gate prompt.
+    enabled = await db.get_enabled_languages() if language_choice is not None or saved_user.get("blocked") else None
+    lang = await _language(update, saved_user, enabled) if enabled is not None else None
+    if enabled is not None and language_choice in enabled:
         lang = await db.set_user_language(user.id, language_choice)
     if saved_user.get("blocked"):
         if query:
@@ -237,11 +268,7 @@ async def require_channel_membership(update, context):
         await _show_prompt(update, context, tr(lang, "blocked"))
         raise ApplicationHandlerStop
     try:
-        chats = required_chats(raw_settings)
-        checks = await asyncio.gather(*(_check_membership(context, {
-            'required_channel_id': chat['chat_id'],
-            'required_channel_cache_seconds': raw_settings.get('required_channel_cache_seconds', 30)},
-            user.id, force=data == CALLBACK_PREFIX + 'check') for chat in chats))
+        chats, checks = await _check_required_chats(context, raw_settings, user.id, data == CALLBACK_PREFIX + 'check')
         settings = {'join_targets': [chat for chat, checked in zip(chats, checks) if checked is not True]}
         joined = True if all(checked is True for checked in checks) else None if None in checks else False
         recent = context.bot_data.setdefault('channel_membership_recent', {})
@@ -258,6 +285,9 @@ async def require_channel_membership(update, context):
     if joined is True:
         # No prompt, no persistent exemption. The next action checks membership again.
         return
+    if enabled is None:
+        enabled = await db.get_enabled_languages()
+        lang = await _language(update, saved_user, enabled)
     if query:
         product_link = re.fullmatch(r'(?:product_id|favorite_buy_id|favorite_product_id):([a-fA-F0-9]{24})', data)
         if product_link:

@@ -253,11 +253,26 @@ async def apply_effective_prices_to_products_for_user(products: list[dict], user
     seen = current_upserts()
     user = dict(seen[user_id]) if seen is not None and user_id in seen else await get_user(user_id)
     user = user or {"user_id": user_id, "pricing_group": DEFAULT_PRICE_GROUP}
-    custom_map = _custom_price_map(await get_user_product_custom_prices(user_id))
+    return _price_catalogue(products, user, await get_user_product_custom_prices(user_id))
+
+
+def _price_catalogue(products, user, custom_prices):
+    custom_map = _custom_price_map(custom_prices)
     return [
         apply_effective_price_to_product(product, user, custom_map.get(_product_name_key(product.get("name"))))
         for product in products
     ]
+
+
+@timed('shop_screen_reads')
+async def get_shop_display_context(user_id: int):
+    seen = current_upserts()
+    user = dict(seen[user_id]) if seen is not None and user_id in seen else await get_user(user_id)
+    # Catalogue, per-user price overrides, and payment configuration are independent.
+    products, overrides, payment = await asyncio.gather(
+        get_all_products_with_availability(), get_user_product_custom_prices(user_id), get_payment_settings())
+    return _price_catalogue(products, user or {'user_id': user_id, 'pricing_group': DEFAULT_PRICE_GROUP},
+                            overrides), payment
 
 
 async def set_user_pricing_group(user_id: int, pricing_group: str) -> bool:
@@ -2286,6 +2301,27 @@ async def get_all_products_with_availability(include_disabled: bool = False) -> 
         lambda: _load_products_for_display(include_disabled), seconds=2)
 
 
+async def _catalogue_order_counts() -> tuple[dict[str, int], dict[str, int]]:
+    """Calculate the two display totals in one pass over active orders."""
+    qty = {"$ifNull": ["$quantity", 1]}
+    unallocated = {"$max": [0, {"$subtract": [qty, {"$ifNull": ["$stock_reserved_quantity", 0]}]}]}
+    rows = await get_db().orders.aggregate([
+        {"$match": {"status": {"$in": ["pending", "pending_stock"]}}},
+        {"$group": {
+            "_id": "$product_name",
+            "pending": {"$sum": {"$cond": [{"$eq": ["$status", "pending_stock"]}, unallocated, 0]}},
+            "active": {"$sum": {"$cond": [{"$ne": [{"$ifNull": ["$is_replacement", False]}, True]}, qty, 0]}},
+        }},
+    ]).to_list(length=None)
+    pending, active = {}, {}
+    for row in rows:
+        key = _product_name_key(row["_id"])
+        if key:
+            pending[key] = pending.get(key, 0) + int(row["pending"] or 0)
+            active[key] = active.get(key, 0) + int(row["active"] or 0)
+    return pending, active
+
+
 async def _load_products_for_display(include_disabled: bool = False) -> list[dict]:
     """Return products with stock/preorder availability using bulk queries.
 
@@ -2325,11 +2361,11 @@ async def _load_products_for_display(include_disabled: bool = False) -> list[dic
         "stock_manager_owner_rate_usdt": 1,
         "actual_stock": _product_stock_count_expr(),
     }
-    products, pending_by_product, active_backorder_by_product = await asyncio.gather(
+    products, (pending_by_product, active_backorder_by_product) = await asyncio.gather(
         get_db().products.aggregate([
             {"$match": visibility_query}, {"$project": project},
         ]).to_list(length=None),
-        get_pending_stock_quantity_map(), get_active_preorder_backorder_quantity_map())
+        _catalogue_order_counts())
     products = sort_products_for_shop(products)
 
     for product in products:

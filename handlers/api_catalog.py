@@ -7,6 +7,7 @@ import database as db
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 from utils.i18n import tr
+from utils.button_styles import STYLE_BACK, styled_button
 
 PAGE_SIZE = 6
 
@@ -26,13 +27,13 @@ async def display(update, context, page=0):
         rows = []
     elif summary.get('maintenance'):
         text = tr(lang, 'api_maintenance')
-        rows = [[InlineKeyboardButton(tr(lang, 'api_title_plain'), callback_data='nav:api')]]
+        rows = [[styled_button(tr(lang, 'api_title_plain'), STYLE_BACK, callback_data='nav:api')]]
     elif await db.is_blocked(uid) or summary.get('disabled'):
         text = tr(lang, 'api_disabled')
-        rows = [[InlineKeyboardButton(tr(lang, 'api_title_plain'), callback_data='nav:api')]]
+        rows = [[styled_button(tr(lang, 'api_title_plain'), STYLE_BACK, callback_data='nav:api')]]
     elif not summary.get('enabled'):
         text = tr(lang, 'api_catalog_generate')
-        rows = [[InlineKeyboardButton(tr(lang, 'api_title_plain'), callback_data='nav:api')]]
+        rows = [[styled_button(tr(lang, 'api_title_plain'), STYLE_BACK, callback_data='nav:api')]]
     else:
         keyword = str(context.user_data.get('api_catalog_query') or '').casefold()
         products = [p for p in await db.get_all_products_with_availability()
@@ -57,7 +58,7 @@ async def display(update, context, page=0):
             navigation.append(InlineKeyboardButton(tr(lang, 'btn_next'), callback_data=f'api_catalog:page:{page+1}'))
         rows = [navigation] if navigation else []
         rows.extend([[InlineKeyboardButton(tr(lang, 'api_catalog_refresh'), callback_data=f'api_catalog:page:{page}')],
-                     [InlineKeyboardButton(tr(lang, 'api_title_plain'), callback_data='nav:api')]])
+                     [styled_button(tr(lang, 'api_title_plain'), STYLE_BACK, callback_data='nav:api')]])
     markup = InlineKeyboardMarkup(rows) if rows else None
     if update.callback_query:
         try:

@@ -96,3 +96,7 @@ async def stop_background_services(application):
         if task:
             task.cancel()
     await asyncio.gather(*(task for task in tasks if task), return_exceptions=True)
+    checks = list(application.bot_data.get("channel_membership_inflight", {}).values())
+    for task in checks:
+        task.cancel()
+    await asyncio.gather(*checks, return_exceptions=True)
