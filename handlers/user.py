@@ -1328,6 +1328,16 @@ async def _acknowledge_shop_tap(query):
         logger.debug("Shop button acknowledgement failed (%s).", type(error).__name__)
 
 
+async def _edit_shop_screen(query, text, **kwargs):
+    try:
+        await query.edit_message_text(text, **kwargs)
+    except BadRequest as error:
+        # A repeat tap can render the same text and keyboard. The screen is
+        # already correct; keep surfacing unrelated Telegram edit failures.
+        if str(error).partition(":")[0].casefold() != "message is not modified":
+            raise
+
+
 async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles main menu navigation buttons from /start."""
     query = update.callback_query
@@ -1343,7 +1353,7 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
     lang = await _user_lang(user_id)
 
     if await db.is_blocked(user_id):
-        await query.edit_message_text(tr(lang, "blocked"))
+        await _edit_shop_screen(query, tr(lang, "blocked"))
         return
 
     if base_action == "shop":
@@ -1351,12 +1361,14 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         _clear_wallet_flow_if_available(user_id)
         products, payment_settings = await db.get_shop_display_context(user_id)
         if not products:
-            await query.edit_message_text(
+            await _edit_shop_screen(
+                query,
                 tr(lang, "shop_empty"),
                 reply_markup=InlineKeyboardMarkup([_back_button(lang)])
             )
             return
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             tr(lang, "shop_title"),
             parse_mode="Markdown",
             reply_markup=_product_list_keyboard(products, payment_settings, lang=lang)
@@ -1377,7 +1389,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
             lines.append(tr(lang, "wallet_inr_balance", balance=f"{inr_bal:.2f}"))
         if len(lines) == 2:
             lines.append(tr(lang, "wallet_no_currency"))
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             "\n".join(lines),
             parse_mode="Markdown",
             reply_markup=_wallet_keyboard(lang)
@@ -1393,7 +1406,7 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if has_methods else
             tr(lang, "load_wallet_none")
         )
-        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
+        await _edit_shop_screen(query, text, parse_mode="Markdown", reply_markup=keyboard)
         return
 
     if base_action == "orders":
@@ -1409,7 +1422,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if page >= total_pages:
             page = total_pages - 1
         orders = await db.get_user_orders(user_id, limit=ORDERS_PAGE_SIZE, skip=page * ORDERS_PAGE_SIZE)
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             _format_user_orders_text(orders, page=page, total_count=total_count, lang=lang),
             parse_mode="Markdown",
             reply_markup=_orders_keyboard(page=page, total_count=total_count, lang=lang)
@@ -1429,7 +1443,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if page >= total_pages:
             page = total_pages - 1
         replacements = await db.get_user_replacement_orders(user_id, limit=REPLACEMENTS_PAGE_SIZE, skip=page * REPLACEMENTS_PAGE_SIZE)
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             _format_user_replacements_text(replacements, page=page, total_count=total_count, lang=lang),
             parse_mode="Markdown",
             reply_markup=_replacements_keyboard(page=page, total_count=total_count, lang=lang)
@@ -1444,7 +1459,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         products = await db.get_all_products_with_availability()
         products = await db.apply_effective_prices_to_products_for_user(products, user_id)
         if not products:
-            await query.edit_message_text(
+            await _edit_shop_screen(
+                query,
                 tr(lang, "favorites_empty_products"),
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([_back_button(lang)])
@@ -1457,7 +1473,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         else:
             text = tr(lang, "favorites_none")
 
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             text,
             parse_mode="Markdown",
             reply_markup=_favorites_keyboard(favorite_products, payment_settings, lang)
@@ -1472,13 +1489,15 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         products = await db.get_all_products_with_availability()
         products = await db.apply_effective_prices_to_products_for_user(products, user_id)
         if not products:
-            await query.edit_message_text(
+            await _edit_shop_screen(
+                query,
                 tr(lang, "favorites_edit_empty"),
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([_back_button(lang)])
             )
             return
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             tr(lang, "favorites_edit_title"),
             parse_mode="Markdown",
             reply_markup=_favorites_edit_keyboard(products, payment_settings, favorite_names, lang)
@@ -1493,13 +1512,14 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if base_action == "api":
         if not query.message or query.message.chat.type != "private":
-            await query.edit_message_text(tr(await _user_lang(update.effective_user.id) if update.effective_user else "en", "api_private"))
+            await _edit_shop_screen(query, tr(await _user_lang(update.effective_user.id) if update.effective_user else "en", "api_private"))
             return
         _shop_flow.pop(user_id, None)
         _clear_wallet_flow_if_available(user_id)
         summary = await db.get_user_api_summary(user_id)
         api_key = summary.get("api_key") if summary.get("enabled") else None
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             _api_link_text(api_key, summary, await _user_lang(update.effective_user.id)),
             parse_mode="HTML",
             reply_markup=_api_link_keyboard(summary, lang),
@@ -1507,7 +1527,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     if base_action == "commands":
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             commands_text(lang),
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([_back_button(lang)])
@@ -1515,7 +1536,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     if base_action == "language":
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             tr(lang, "language_current", language=language_name(lang)),
             parse_mode="Markdown",
             reply_markup=_language_keyboard(await db.get_enabled_languages()),
@@ -1523,7 +1545,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     if base_action == "support":
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             _support_text(lang),
             reply_markup=_support_keyboard(include_back=True, lang=lang)
         )
@@ -1532,7 +1555,8 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if base_action == "back":
         _shop_flow.pop(user_id, None)
         _clear_wallet_flow_if_available(user_id)
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             _main_menu_text(query.from_user.first_name, lang),
             parse_mode="Markdown",
             reply_markup=_main_menu_keyboard(user_id, lang)
@@ -1597,7 +1621,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
 
     product = product or await db.get_product_for_display(product_name)
     if not product:
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             tr(lang, "product_not_found"),
             reply_markup=InlineKeyboardMarkup([_back_button(lang)])
         )
@@ -1607,7 +1632,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
     back_keyboard = _product_buy_keyboard(back_to, lang)
 
     if product.get("enabled", True) is False:
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             tr(lang, "product_unavailable", product=display_product),
             parse_mode="Markdown",
             reply_markup=back_keyboard
@@ -1623,7 +1649,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
         or _payment_enabled(payment_settings, "wallet_usdt")
         or _payment_enabled(payment_settings, "wallet_inr")
     ):
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             tr(lang, "no_payment_methods"),
             reply_markup=InlineKeyboardMarkup([_back_button(lang)])
         )
@@ -1636,7 +1663,7 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
     if stock_count <= 0:
         if not db.product_preorder_enabled(product):
             back_keyboard = await _stock_watch_keyboard(product, user_id, lang, back_keyboard)
-            await query.edit_message_text(tr(lang, "product_out_stock", product=display_product),
+            await _edit_shop_screen(query, tr(lang, "product_out_stock", product=display_product),
                 parse_mode="Markdown", reply_markup=back_keyboard)
             return
         back_keyboard, status = await asyncio.gather(
@@ -1650,7 +1677,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
         min_qty_for_product, _ = _get_order_quantity_limits(product, None)
 
         if not db.product_preorder_enabled(product):
-            await query.edit_message_text(
+            await _edit_shop_screen(
+                query,
                 tr(lang, "product_out_stock", product=display_product),
                 parse_mode="Markdown",
                 reply_markup=back_keyboard
@@ -1658,7 +1686,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
             return
 
         if user_remaining < min_qty_for_product and preorder_capacity >= min_qty_for_product:
-            await query.edit_message_text(
+            await _edit_shop_screen(
+                query,
                 tr(lang, "preorder_user_limit_reached", product=display_product, active=user_active_qty, limit=user_limit),
                 parse_mode="Markdown",
                 reply_markup=back_keyboard
@@ -1666,7 +1695,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
             return
 
         if preorder_capacity < min_qty_for_product or preorder_max_qty < min_qty_for_product:
-            await query.edit_message_text(
+            await _edit_shop_screen(
+                query,
                 tr(lang, "preorder_full", product=display_product),
                 parse_mode="Markdown",
                 reply_markup=back_keyboard
@@ -1677,7 +1707,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
     else:
         min_qty, max_qty = _get_order_quantity_limits(product, stock_count)
         if stock_count < min_qty:
-            await query.edit_message_text(
+            await _edit_shop_screen(
+                query,
                 tr(lang, "product_not_enough_stock", product=display_product),
                 parse_mode="Markdown",
                 reply_markup=back_keyboard
@@ -1686,7 +1717,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
 
     if is_preorder:
         _shop_flow[user_id] = {"step": "quantity", "product": product, "is_preorder": True}
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             compact_blank_lines(product_heading(tr(
                 lang,
                 "preorder_quantity_prompt",
@@ -1705,7 +1737,8 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
         return
 
     _shop_flow[user_id] = {"step": "quantity", "product": product}
-    await query.edit_message_text(
+    await _edit_shop_screen(
+        query,
         compact_blank_lines(product_heading(tr(lang, "quantity_prompt", product=html.escape(product_emoji_label(product), quote=False), description=_product_details_block(product, lang), price=html.escape(_price_label(product, payment_settings, lang=lang), quote=False), stock=stock_count))),
         parse_mode="HTML",
         reply_markup=back_keyboard
@@ -1721,12 +1754,13 @@ async def handle_product_select(update: Update, context: ContextTypes.DEFAULT_TY
     lang = await _user_lang(user_id)
 
     if await db.is_blocked(user_id):
-        await query.edit_message_text(tr(lang, "blocked"))
+        await _edit_shop_screen(query, tr(lang, "blocked"))
         return
 
     _, product = await _product_from_callback(query.data or "")
     if not product:
-        await query.edit_message_text(
+        await _edit_shop_screen(
+            query,
             tr(lang, "product_not_found"),
             reply_markup=InlineKeyboardMarkup([_back_button(lang)])
         )

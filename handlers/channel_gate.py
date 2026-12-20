@@ -84,6 +84,12 @@ def _cache_deadline(entry, ttl):
     return min(entry[0], entry[2] + ttl) if len(entry) > 2 else entry[0]
 
 
+def _cache_joined(cache, key, verified_at, ttl):
+    if key not in cache and len(cache) >= 10000:
+        cache.pop(next(iter(cache)), None)
+    cache[key] = (verified_at + ttl, True, verified_at)
+
+
 async def handle_membership_update(update, context):
     event = update.chat_member
     settings = await db.get_secret_settings()
@@ -98,15 +104,26 @@ async def handle_membership_update(update, context):
         return
     cache = context.bot_data.setdefault('channel_membership_cache', {})
     uid = event.new_chat_member.user.id
+    joined = chat_member_is_joined(event.new_chat_member)
+    ttl = _ttl(settings) if channel_gate_enabled(settings.get('required_channel_enabled')) else 0
+    verified_at = None
+    if joined and ttl and not chat_member_is_joined(event.old_chat_member):
+        age = time.time() - event.date.timestamp()
+        if 0 <= age < min(ttl, 10):
+            # A fresh Telegram join event is already positive verification.
+            # Don't renew access from a replayed/queued event or reset its age.
+            verified_at = time.monotonic() - age
     for channel in matches:
         key = (channel, uid)
         cache.pop(key, None)
+        if verified_at is not None:
+            _cache_joined(cache, key, verified_at, ttl)
         # A newer membership event must not be overwritten by an older RPC.
         task = context.bot_data.get('channel_membership_inflight', {}).get(key)
         if task and not task.done():
             context.bot_data.setdefault('channel_membership_revisions', {})[key] = (
-                time.monotonic_ns(), chat_member_is_joined(event.new_chat_member))
-    # Telegram's leave/join events invalidate the cached status immediately.
+                time.monotonic_ns(), joined)
+    # A leave always clears access for that chat, even during a live lookup.
 
 
 async def _check_membership(context, settings, user_id, force=False, refresh=False):
@@ -166,11 +183,9 @@ async def _fetch_membership(context, settings, key, revision):
             return bool(revisions.get(key, (None, False))[1])
         if not joined:
             cache.pop(key, None)
-        if joined and _ttl(settings):
-            if len(cache) >= 10000:
-                cache.pop(next(iter(cache)), None)
-            checked_at = int(time.monotonic())
-            cache[key] = (checked_at + _ttl(settings), True, checked_at)
+        ttl = _ttl(settings)
+        if joined and ttl:
+            _cache_joined(cache, key, time.monotonic(), ttl)
         return joined
     except RetryAfter as error:
         delay = error.retry_after
@@ -294,7 +309,7 @@ async def require_channel_membership(update, context):
         settings = {}
         joined = None
     if joined is True:
-        # No prompt, no persistent exemption. The next action checks membership again.
+        # No prompt or persistent exemption. Cached verification expires or is invalidated.
         return
     if enabled is None:
         enabled = await db.get_enabled_languages()
