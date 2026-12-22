@@ -265,12 +265,13 @@ def _price_catalogue(products, user, custom_prices):
 
 
 @timed('shop_screen_reads')
-async def get_shop_display_context(user_id: int):
+async def get_shop_display_context(user_id: int, *, refresh: bool = False):
     seen = current_upserts()
     user = dict(seen[user_id]) if seen is not None and user_id in seen else await get_user(user_id)
     # Catalogue, per-user price overrides, and payment configuration are independent.
     products, overrides, payment = await asyncio.gather(
-        get_all_products_with_availability(), get_user_product_custom_prices(user_id), get_payment_settings())
+        get_all_products_with_availability(refresh=refresh),
+        get_user_product_custom_prices(user_id), get_payment_settings())
     return _price_catalogue(products, user or {'user_id': user_id, 'pricing_group': DEFAULT_PRICE_GROUP},
                             overrides), payment
 
@@ -2345,9 +2346,9 @@ async def claim_restock_notification_slot(
 
 
 @timed('catalogue')
-async def get_all_products_with_availability(include_disabled: bool = False) -> list[dict]:
+async def get_all_products_with_availability(include_disabled: bool = False, *, refresh: bool = False) -> list[dict]:
     return await _DISPLAY_CACHE.get(('catalogue', id(get_db()), include_disabled),
-        lambda: _load_products_for_display(include_disabled), seconds=2)
+        lambda: _load_products_for_display(include_disabled), seconds=2, refresh=refresh)
 
 
 async def _catalogue_order_counts() -> tuple[dict[str, int], dict[str, int]]:

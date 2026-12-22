@@ -418,6 +418,7 @@ def _product_list_keyboard(products: list[dict], payment_settings: dict | None =
         for p in products
     ]
     if include_back:
+        buttons.append([styled_button(tr(lang, "btn_refresh_shop"), STYLE_PRIMARY, callback_data="nav:shop:refresh")])
         buttons.append([styled_button(tr(lang, "btn_search"), STYLE_PRIMARY, callback_data="nav:search")])
         buttons.append(_back_button(lang))
     return InlineKeyboardMarkup(buttons)
@@ -1075,15 +1076,8 @@ async def cmd_shop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _shop_flow.pop(user_id, None)
     _clear_wallet_flow_if_available(user_id)
     products, payment_settings = await db.get_shop_display_context(user_id)
-    if not products:
-        await update.message.reply_text(
-            tr(lang, "shop_empty"),
-            reply_markup=InlineKeyboardMarkup([_back_button(lang)])
-        )
-        return
-
     await update.message.reply_text(
-        tr(lang, "shop_title"),
+        tr(lang, "shop_title" if products else "shop_empty"),
         parse_mode="Markdown",
         reply_markup=_product_list_keyboard(products, payment_settings, lang=lang)
     )
@@ -1347,17 +1341,10 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if base_action == "shop":
         _shop_flow.pop(user_id, None)
         _clear_wallet_flow_if_available(user_id)
-        products, payment_settings = await db.get_shop_display_context(user_id)
-        if not products:
-            await _edit_shop_screen(
-                query,
-                tr(lang, "shop_empty"),
-                reply_markup=InlineKeyboardMarkup([_back_button(lang)])
-            )
-            return
+        products, payment_settings = await db.get_shop_display_context(user_id, refresh=action == "shop:refresh")
         await _edit_shop_screen(
             query,
-            tr(lang, "shop_title"),
+            tr(lang, "shop_title" if products else "shop_empty"),
             parse_mode="Markdown",
             reply_markup=_product_list_keyboard(products, payment_settings, lang=lang)
         )

@@ -27,16 +27,17 @@ class AsyncDisplayCache:
         self.rows.move_to_end(key)
         return copy.deepcopy(select(cached[1]))
 
-    async def get(self, key, loader, seconds=2):
+    async def get(self, key, loader, seconds=2, *, refresh=False):
         loop = asyncio.get_running_loop()
         if self.loop is not loop:
             self.loop = loop
             self.clear()
             self.pending.clear()
         cached = self.rows.get(key)
-        if cached and cached[0] > time.monotonic():
+        if not refresh and cached and cached[0] > time.monotonic():
             self.rows.move_to_end(key)
             return copy.deepcopy(cached[1])
+        # A refresh bypasses completed snapshots but shares a load in progress.
         task = self.pending.get(key)
         if task is None:
             generation = self.generation
