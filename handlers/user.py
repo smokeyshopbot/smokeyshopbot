@@ -22,7 +22,7 @@ import io
 from datetime import datetime, timezone
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest
 from telegram.helpers import escape_markdown
 
 from utils.wallet_credits import WalletCreditReview
@@ -35,6 +35,7 @@ from utils.messages import commands_text, compact_blank_lines, md_code, telegram
 from utils.i18n import tr, language_name, normalize_lang, SUPPORTED_LANGUAGES
 from utils.stock_subscriptions import subscribe_async, unsubscribe_async, is_subscribed_async
 from utils.api_documentation import text as api_documentation_text
+from utils.update_processor import schedule_navigation_ack
 from handlers.replacements import start_report_from_query
 
 logger = logging.getLogger(__name__)
@@ -1319,15 +1320,6 @@ async def handle_get_order_lookup(update: Update, context: ContextTypes.DEFAULT_
     return True
 
 
-async def _acknowledge_shop_tap(query):
-    try:
-        await asyncio.wait_for(query.answer(), timeout=2)
-    except (TelegramError, TimeoutError) as error:
-        # The acknowledgement only clears the spinner. A slow or expired
-        # acknowledgement must not prevent sending the actual screen.
-        logger.debug("Shop button acknowledgement failed (%s).", type(error).__name__)
-
-
 async def _edit_shop_screen(query, text, **kwargs):
     try:
         await query.edit_message_text(text, **kwargs)
@@ -1344,10 +1336,6 @@ async def handle_nav_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE)
     action = query.data.split(":", 1)[1]
     action_parts = action.split(":")
     base_action = action_parts[0]
-    if base_action == "shop":
-        context.application.create_task(_acknowledge_shop_tap(query), update=update)
-    else:
-        await query.answer()
     user_id = query.from_user.id
     await db.upsert_user(user_id, query.from_user.username or "")
     lang = await _user_lang(user_id)
@@ -1748,7 +1736,6 @@ async def _show_quantity_prompt(query, user_id: int, product_name: str, *, back_
 async def handle_product_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles selecting a product from the normal shop list."""
     query = update.callback_query
-    context.application.create_task(_acknowledge_shop_tap(query), update=update)
     user_id = query.from_user.id
     await db.upsert_user(user_id, query.from_user.username or "")
     lang = await _user_lang(user_id)
@@ -2298,7 +2285,7 @@ async def handle_favorite_button(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if action in {"favorite_buy", "favorite_product", "favorite_buy_id", "favorite_product_id"}:
-        context.application.create_task(_acknowledge_shop_tap(query), update=update)
+        schedule_navigation_ack(update, context)
         if not product:
             await query.edit_message_text(
                 tr(lang, "product_not_found"),

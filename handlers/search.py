@@ -85,7 +85,6 @@ async def cmd_search(update, context):
 
 async def handle_search_callback(update, context):
     query = update.callback_query
-    await query.answer()
     if await db.is_blocked(query.from_user.id): return
     data = str(query.data or "")
     if data.startswith("search:page:"):

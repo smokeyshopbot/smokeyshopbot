@@ -35,7 +35,7 @@ from telegram.ext import (
 )
 
 from telegram.error import Conflict
-from utils.premium_emoji_bot import PremiumEmojiBot
+from utils.polling_bot import PollingBot, RetryingPollingError
 from pymongo import MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
@@ -58,7 +58,9 @@ from handlers.web_login import (COMMAND as WEB_LOGIN_COMMAND, NUMERIC_REPLY as W
 from handlers.channel_gate import require_channel_membership, handle_channel_gate_action, handle_membership_update, start_membership_cache_refresh
 from handlers.group import cmd_group
 from handlers.api_catalog import cmd_api_products, handle_api_catalog
-from utils.update_processor import OrderedUserProcessor, SHOP_SLOW_SECONDS, shopping_action
+from utils.update_processor import (
+    BROWSING_ACTIONS, OrderedUserProcessor, SHOP_SLOW_SECONDS, interaction_action, with_navigation_ack,
+)
 from utils.performance import current as performance_current, Profile as PerformanceProfile
 from utils.update_context import upserts, UpdateCache
 from handlers.search import cmd_search, handle_search_callback, handle_search_input, clear_search_flow
@@ -675,7 +677,7 @@ async def _record_outgoing_notification(kind: str, method_name: str, result, arg
         logger.warning("Could not record outgoing Telegram %s notification", method_name, exc_info=True)
 
 
-class NotificationRecordingBot(PremiumEmojiBot):
+class NotificationRecordingBot(PollingBot):
     """ExtBot that records sent message IDs for WebAdmin's recent-delete panel.
 
     python-telegram-bot freezes Bot instances, so assigning wrapped methods with
@@ -824,7 +826,7 @@ async def post_init(application):
 
 
 async def log_runtime_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Make Telegram polling conflicts clear instead of repeating stack traces."""
+    """Report actual bot errors; getUpdates outages already have their own logs."""
     error = getattr(context, "error", None)
     if isinstance(error, Conflict):
         logger.error(
@@ -833,6 +835,8 @@ async def log_runtime_error(update: object, context: ContextTypes.DEFAULT_TYPE) 
         )
         _release_distributed_polling_lock()
         _os._exit(1)
+    if update is None and isinstance(error, RetryingPollingError):
+        return
     logger.exception("Unhandled bot error", exc_info=error)
 
 
@@ -850,8 +854,8 @@ class CoordinatedApplication(Application):
             upserts.reset(token)
             performance_current.reset(performance_token)
             elapsed = time.monotonic() - started_at
-            action = shopping_action(update) if elapsed >= SHOP_SLOW_SECONDS else None
-            if action or elapsed > 2:
+            action = interaction_action(update) if elapsed >= SHOP_SLOW_SECONDS else None
+            if action in BROWSING_ACTIONS or elapsed > 2:
                 stages = '; '.join(f'{name} max={peak:.2f}s/{count} calls' for name, (total, count, peak) in
                     sorted(profile.timings.items(), key=lambda item: item[1][2], reverse=True)[:8])
                 logger.warning('Slow bot update %s (%s): %.2fs; MongoDB %s commands / %.2fs, slowest %s %.2fs. Stages: %s',
@@ -917,11 +921,11 @@ def main():
 
     # ── User inline button callbacks ──
     app.add_handler(CallbackQueryHandler(handle_channel_gate_action, pattern=r"^channel_gate:"))
-    app.add_handler(CallbackQueryHandler(handle_api_catalog, pattern=r"^api_catalog:"))
-    app.add_handler(CallbackQueryHandler(handle_search_callback, pattern=r"^(search:|nav:search$)"))
+    app.add_handler(CallbackQueryHandler(with_navigation_ack(handle_api_catalog), pattern=r"^api_catalog:"))
+    app.add_handler(CallbackQueryHandler(with_navigation_ack(handle_search_callback), pattern=r"^(search:|nav:search$)"))
     app.add_handler(CallbackQueryHandler(handle_language_select, pattern=r"^lang:"))
-    app.add_handler(CallbackQueryHandler(handle_nav_buttons, pattern=r"^nav:"))
-    app.add_handler(CallbackQueryHandler(handle_product_select, pattern=r"^(product:|product_id:)"))
+    app.add_handler(CallbackQueryHandler(with_navigation_ack(handle_nav_buttons), pattern=r"^nav:"))
+    app.add_handler(CallbackQueryHandler(with_navigation_ack(handle_product_select), pattern=r"^(product:|product_id:)"))
     app.add_handler(CallbackQueryHandler(handle_stock_watch, pattern=r"^stock_watch:"))
     app.add_handler(CallbackQueryHandler(handle_favorite_button, pattern=r"^(fav:|fav_id:|favorite_product:|favorite_product_id:|favorite_buy:|favorite_buy_id:)"))
     app.add_handler(CallbackQueryHandler(handle_payment_method_select, pattern=r"^pay:"))
@@ -931,8 +935,8 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_usdt_manual_button, pattern=r"^usdt_manual:"))
     app.add_handler(CallbackQueryHandler(handle_upi_paid_button, pattern=r"^upi_paid:"))
     app.add_handler(CallbackQueryHandler(handle_binance_paid_button, pattern=r"^binance_paid:"))
-    app.add_handler(CallbackQueryHandler(handle_wallet_currency_select, pattern=r"^wallet_currency:"))
-    app.add_handler(CallbackQueryHandler(handle_wallet_history_page, pattern=r"^wallethistory:"))
+    app.add_handler(CallbackQueryHandler(with_navigation_ack(handle_wallet_currency_select), pattern=r"^wallet_currency:"))
+    app.add_handler(CallbackQueryHandler(with_navigation_ack(handle_wallet_history_page), pattern=r"^wallethistory:"))
     app.add_handler(CallbackQueryHandler(handle_report_callbacks, pattern=r"^report:"))
     app.add_handler(CallbackQueryHandler(handle_api_callbacks, pattern=r"^api:"))
 

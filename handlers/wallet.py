@@ -158,7 +158,6 @@ async def cmd_wallet_history(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def handle_wallet_history_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle Wallet History pagination for normal users."""
     query = update.callback_query
-    await query.answer()
     user_id = query.from_user.id
     await db.upsert_user(user_id, query.from_user.username or "")
     lang = await db.get_user_language(user_id)
@@ -184,7 +183,6 @@ async def handle_wallet_history_page(update: Update, context: ContextTypes.DEFAU
 
 async def handle_wallet_currency_select(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     user_id = query.from_user.id
     lang = await db.get_user_language(user_id)
     currency = query.data.split(":", 1)[1]

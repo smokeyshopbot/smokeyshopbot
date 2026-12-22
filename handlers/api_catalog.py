@@ -77,7 +77,6 @@ async def cmd_api_products(update, context):
 
 
 async def handle_api_catalog(update, context):
-    await update.callback_query.answer()
     if update.callback_query.data == 'api_catalog:open':
         context.user_data['api_catalog_query'] = ''
         page = 0
